@@ -124,6 +124,111 @@ function Reviewer({ user, onLogout }: { user: User; onLogout: () => void }) {
   })}</div></aside><section className="review-main"><div className="review-header"><div><p className="eyebrow">IMAGE {String(image.id).padStart(4, '0')} · {image.split?.toUpperCase()}</p><h1>{image.title}</h1></div><span className={`status-badge ${selected ? '' : 'pending'}`}>{selected ? `Marked ${selected.label}` : 'Needs review'}</span></div><div className="image-toolbar"><span>{imageLoading ? 'Loading from the Aariz archive...' : 'Whole image shown · zoom to inspect'}</span><div className="zoom-controls"><button className="zoom-button" onClick={() => changeZoom(-0.25)} disabled={zoom <= 1}><ZoomOut size={17} /></button><strong>{Math.round(zoom * 100)}%</strong><button className="zoom-button" onClick={() => changeZoom(0.25)} disabled={zoom >= 3}><ZoomIn size={17} /></button><button className="zoom-button" onClick={() => setZoom(1)} disabled={zoom === 1}><RotateCcw size={16} /></button></div></div><div className={`image-stage ${zoom > 1 ? 'zoomed' : ''}`} ref={stageRef}>{imageLoading && <div className="image-loading"><span className="spinner" /></div>}<img key={image.id} className="ceph-image" src={`/api/images/${image.id}`} alt={image.title} onLoad={() => setLoadedId(image.id)} onError={() => { setLoadedId(image.id); setError('Could not load this image from the Aariz archive.'); }} style={{ width: `${zoom * 100}%`, height: `${zoom * 100}%` }} /></div><div className="decision-row"><button className={`decision clear ${selected?.label === 'clear' ? 'active' : ''}`} onClick={() => void saveLabel('clear')}><span className="decision-icon"><Check size={20} /></span><span><strong>Clear</strong><small>Cervical region is clearly visible</small></span></button><button className={`decision unclear ${selected?.label === 'unclear' ? 'active' : ''}`} onClick={() => void saveLabel('unclear')}><span className="decision-icon"><X size={20} /></span><span><strong>Unclear</strong><small>Cervical region is not clearly visible</small></span></button></div><div className="navigation"><button className="secondary" onClick={() => go(index - 1)} disabled={index === 0}><ChevronLeft size={17} /> Previous</button><span>{error ? <span className="error">{error}</span> : `${index + 1} / ${batchImages.length} · use ← → keys`}</span><button className="primary" onClick={() => go(index + 1)} disabled={index === batchImages.length - 1}>Next <ChevronRight size={17} /></button></div></section></div></main>;
 }
 
+type Landmark = { symbol: string; title: string; x: number; y: number };
+type Annotation = { at: string | null; updatedAt: string | null; openIssues: number };
+type Details = {
+  id: number; title: string; file: string; split: string; cephId: string; datasetName: string | null;
+  cvm: (Annotation & { title: string; value: number }) | null;
+  machine: { name: string; pixelSize: number; imageFormat: string; mode: string } | null;
+  senior: (Annotation & { landmarks: Landmark[] }) | null;
+  junior: (Annotation & { landmarks: Landmark[] }) | null;
+};
+type ImageStat = ImageRecord & { clear: number; unclear: number; total: number; majority: string };
+
+const cephName = (id: number) => `Ceph ${String(id).padStart(4, '0')}`;
+const formatDate = (value?: string | null) => value ? value.replace('T', ' ').slice(0, 16) : '—';
+
+function CephModal({ items, index, onIndex, onClose, reviews, profiles }: { items: ImageStat[]; index: number; onIndex: (index: number) => void; onClose: () => void; reviews: Review[]; profiles: Profile[] }) {
+  const item = items[index];
+  const cache = useRef(new Map<number, Details>());
+  const [details, setDetails] = useState<Details | null>(null);
+  const [error, setError] = useState('');
+  const [size, setSize] = useState<{ id: number; width: number; height: number }>();
+  const [overlay, setOverlay] = useState<'senior' | 'junior' | 'none'>('senior');
+  const hasPrev = index > 0;
+  const hasNext = index < items.length - 1;
+
+  useEffect(() => {
+    let cancelled = false;
+    const fetchDetails = (id: number) => cache.current.has(id) ? Promise.resolve(cache.current.get(id)!) : api<{ details: Details }>(`/api/admin/images/${id}`).then(({ details: value }) => { cache.current.set(id, value); return value; });
+    setError('');
+    setDetails(cache.current.get(item.id) ?? null);
+    fetchDetails(item.id).then((value) => { if (!cancelled) setDetails(value); }).catch((loadError) => { if (!cancelled) setError(message(loadError, 'Could not load dataset details.')); });
+    const next = items[index + 1];
+    if (next) { new Image().src = `/api/images/${next.id}`; void fetchDetails(next.id).catch(() => undefined); }
+    return () => { cancelled = true; };
+  }, [item.id]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+      if (event.key === 'ArrowRight' && hasNext) onIndex(index + 1);
+      if (event.key === 'ArrowLeft' && hasPrev) onIndex(index - 1);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  const emailFor = (id: string) => profiles.find((profile) => profile.id === id)?.email || 'Removed reviewer';
+  const votes = reviews.filter((review) => review.cephalogram_id === item.id);
+  const shown = details && details.id === item.id ? details : null;
+  const pixel = shown?.machine?.pixelSize;
+  const juniorBySymbol = new Map((shown?.junior?.landmarks || []).map((landmark) => [landmark.symbol, landmark]));
+  const rows = (shown?.senior?.landmarks || []).map((senior) => {
+    const junior = juniorBySymbol.get(senior.symbol);
+    const distance = junior ? Math.hypot(senior.x - junior.x, senior.y - junior.y) : null;
+    return { senior, junior, distance };
+  });
+  const measured = rows.filter((row) => row.distance !== null);
+  const meanError = measured.length ? measured.reduce((sum, row) => sum + row.distance!, 0) / measured.length : null;
+  const points = overlay === 'none' ? [] : shown?.[overlay]?.landmarks || [];
+  const imageSize = size?.id === item.id ? size : undefined;
+  const stop = (event: React.MouseEvent) => event.stopPropagation();
+
+  return <div className="modal-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label={`${cephName(item.id)} details`}>
+    <button className="modal-arrow left" onClick={(event) => { stop(event); onIndex(index - 1); }} disabled={!hasPrev} aria-label="Previous cephalogram"><ChevronLeft size={26} /></button>
+    <div className="ceph-modal" onClick={stop}>
+      <div className="modal-head"><div><p className="eyebrow">IMAGE {String(item.id).padStart(4, '0')} · {item.split?.toUpperCase()} · {index + 1} / {items.length}</p><h2>{cephName(item.id)}</h2><p className="muted">{item.title}</p></div><button className="icon-button" onClick={onClose} aria-label="Close"><X size={20} /></button></div>
+      <div className="modal-body">
+        <div className="modal-image-col">
+          <div className="modal-image-stage">
+            {!imageSize && <div className="image-loading"><span className="spinner" /></div>}
+            <div className="modal-image-wrap">
+              <img key={item.id} src={`/api/images/${item.id}`} alt={item.title} onLoad={(event) => setSize({ id: item.id, width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} />
+              {imageSize && points.length > 0 && <svg viewBox={`0 0 ${imageSize.width} ${imageSize.height}`} preserveAspectRatio="none">{points.map((point) => <g key={point.symbol}><circle cx={point.x} cy={point.y} r={imageSize.width / 140} className={`landmark-dot ${overlay}`} /><text x={point.x + imageSize.width / 90} y={point.y + imageSize.width / 220} fontSize={imageSize.width / 55}>{point.symbol}</text></g>)}</svg>}
+            </div>
+          </div>
+          <div className="overlay-toggle"><span>Landmarks</span>{(['senior', 'junior', 'none'] as const).map((value) => <button key={value} className={overlay === value ? 'active' : ''} onClick={() => setOverlay(value)}>{value === 'none' ? 'Hide' : value === 'senior' ? 'Senior' : 'Junior'}</button>)}{imageSize && <small>{imageSize.width} × {imageSize.height}px</small>}</div>
+        </div>
+        <div className="modal-info">
+          {error && <p className="error">{error}</p>}
+          {!shown && !error && <p className="muted">Loading dataset details…</p>}
+          {shown && <>
+            <div className="cvm-card"><span>CVM stage</span><strong>{shown.cvm?.title || 'Not recorded'}</strong>{shown.cvm && <small>Stage {shown.cvm.value} of 6 · labelled {formatDate(shown.cvm.at)} · updated {formatDate(shown.cvm.updatedAt)}{shown.cvm.openIssues ? ` · ${shown.cvm.openIssues} open issues` : ''}</small>}</div>
+            <dl className="detail-list">
+              <div><dt>Cephalogram ID</dt><dd>{shown.cephId}</dd></div>
+              <div><dt>File</dt><dd>{shown.file}</dd></div>
+              <div><dt>Dataset split</dt><dd className="capitalize">{shown.machine?.mode || shown.split}</dd></div>
+              <div><dt>Dataset</dt><dd>{shown.datasetName || 'Aariz'}</dd></div>
+              <div><dt>Imaging device</dt><dd>{shown.machine?.name || '—'}</dd></div>
+              <div><dt>Pixel size</dt><dd>{pixel ? `${pixel} mm` : '—'}</dd></div>
+              <div><dt>Image format</dt><dd className="uppercase">{shown.machine?.imageFormat || shown.file.split('.').pop()}</dd></div>
+              <div><dt>Senior landmarks</dt><dd>{shown.senior ? `${shown.senior.landmarks.length} · reviewed ${formatDate(shown.senior.at)}` : '—'}</dd></div>
+              <div><dt>Junior landmarks</dt><dd>{shown.junior ? `${shown.junior.landmarks.length} · labelled ${formatDate(shown.junior.at)}` : '—'}</dd></div>
+              <div><dt>Senior vs junior MRE</dt><dd>{meanError === null ? '—' : `${meanError.toFixed(1)} px${pixel ? ` · ${(meanError * pixel).toFixed(2)} mm` : ''}`}</dd></div>
+            </dl>
+          </>}
+          <h3>Reviewer consensus</h3>
+          <div className="consensus-chips"><span className="green-text">{item.clear} clear</span><span className="red-text">{item.unclear} unclear</span><span className={item.majority === 'clear' ? 'green-text' : item.majority === 'unclear' ? 'red-text' : ''}>Majority: {item.majority === 'unmarked' ? '—' : item.majority}</span></div>
+          {votes.length ? <div className="vote-list">{votes.map((vote) => <div key={vote.reviewer_id}><span>{emailFor(vote.reviewer_id)}</span><b className={vote.label === 'clear' ? 'green-text' : 'red-text'}>{vote.label}</b><small>{formatDate(vote.updated_at)}</small></div>)}</div> : <p className="muted small">No reviewer has marked this image yet.</p>}
+          {rows.length > 0 && <><h3>Cephalometric landmarks</h3><div className="landmark-table"><div className="landmark-row landmark-head"><span>Landmark</span><span>Senior (x, y)</span><span>Junior (x, y)</span><span>Δ {pixel ? 'mm' : 'px'}</span></div>{rows.map(({ senior, junior, distance }) => <div className="landmark-row" key={senior.symbol}><span title={senior.title}><b>{senior.symbol}</b> {senior.title}</span><span>{senior.x}, {senior.y}</span><span>{junior ? `${junior.x}, ${junior.y}` : '—'}</span><span>{distance === null ? '—' : pixel ? (distance * pixel).toFixed(2) : distance.toFixed(1)}</span></div>)}</div></>}
+        </div>
+      </div>
+    </div>
+    <button className="modal-arrow right" onClick={(event) => { stop(event); onIndex(index + 1); }} disabled={!hasNext} aria-label="Next cephalogram"><ChevronRight size={26} /></button>
+  </div>;
+}
+
 function Admin({ user, onLogout }: { user: User; onLogout: () => void }) {
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [images, setImages] = useState<ImageRecord[]>([]);
@@ -134,6 +239,7 @@ function Admin({ user, onLogout }: { user: User; onLogout: () => void }) {
   const [selectedReviewer, setSelectedReviewer] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  const [openIndex, setOpenIndex] = useState<number | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -142,7 +248,7 @@ function Admin({ user, onLogout }: { user: User; onLogout: () => void }) {
   };
   useEffect(() => { void load(); }, []);
 
-  const imageStats = useMemo(() => images.map((image) => {
+  const imageStats = useMemo<ImageStat[]>(() => images.map((image) => {
     const values = reviews.filter((review) => review.cephalogram_id === image.id);
     const clear = values.filter((review) => review.label === 'clear').length;
     const unclear = values.filter((review) => review.label === 'unclear').length;
@@ -172,7 +278,7 @@ function Admin({ user, onLogout }: { user: User; onLogout: () => void }) {
   const clearByReviewer = (reviewerId: string) => reviews.filter((review) => review.reviewer_id === reviewerId && review.label === 'clear').length;
   const chartTotal = Math.max(resolvedTotal, 1);
 
-  return <main className="app-shell"><Header user={user} onLogout={onLogout} /><div className="admin-layout"><div className="admin-heading"><div><p className="eyebrow">ADMIN CONSOLE</p><h1>Research overview</h1><p className="muted">Shared reviewer activity and image-level consensus.</p></div><span className="secure-label"><ShieldCheck size={16} /> Self-hosted storage</span></div>{error && <p className="error">{error}</p>}{loading ? <p className="muted">Loading statistics...</p> : <><div className="stat-grid"><div className="stat-card"><Users size={19} /><span>Reviewers</span><strong>{profiles.length}</strong><small>accounts created</small></div><div className="stat-card"><ClipboardList size={19} /><span>Total marked</span><strong>{reviews.length}</strong><small>shared submissions</small></div><div className="stat-card green-stat"><Check size={19} /><span>Clear majority</span><strong>{clearMajority.length}</strong><small>{available.length ? Math.round(clearMajority.length / available.length * 100) : 0}% of available images</small></div><div className="stat-card"><BarChart3 size={19} /><span>Resolved images</span><strong>{resolvedTotal}</strong><small>{ties.length} tied</small></div></div><div className="admin-columns"><section className="panel"><div className="panel-heading"><div><h2>Reviewer accounts</h2><p className="muted">Create and manage reviewer accounts.</p></div><span className="count-tag">{profiles.length}</span></div><form className="add-reviewer" onSubmit={(event) => void createReviewer(event)}><input type="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="reviewer@email.com" required /><input type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Temporary password" minLength={6} required /><button className="primary"><Plus size={17} /> Add</button></form><div className="table"><div className="table-row table-head"><span>Email</span><span>Marked</span><span>Clear</span><span>Actions</span></div>{profiles.map((profile) => <div className="table-row reviewer-row" key={profile.id}><span>{profile.email}</span><span>{markedByReviewer(profile.id)} / {images.length}</span><span className="green-text">{clearByReviewer(profile.id)}</span><span className="reviewer-actions"><input className="password-reset-input" type="password" value={draftPasswords[profile.id] || ''} onChange={(event) => setDraftPasswords((current) => ({ ...current, [profile.id]: event.target.value }))} placeholder="New password" /><button className="mini-button" onClick={() => void resetPassword(profile.id)}>Reset</button><button className="mini-button danger-button" onClick={() => void resetReviews(profile.id)}>Clear all</button></span></div>)}</div></section><section className="panel split-panel"><div className="panel-heading"><div><h2>Available-image split</h2><p className="muted">70/15/15 from resolved reviewer majorities</p></div></div><div className="split-summary"><strong>{resolvedTotal}</strong><span>resolved images available</span></div><div className="split-bars"><div><span><i className="bar train" />Train <strong>{resolvedTotal ? Math.round(train / resolvedTotal * 100) : 0}%</strong></span><b>{train} images</b></div><div><span><i className="bar validation" />Validation <strong>{resolvedTotal ? Math.round(validation / resolvedTotal * 100) : 0}%</strong></span><b>{validation} images</b></div><div><span><i className="bar test" />Test <strong>{resolvedTotal ? Math.round(test / resolvedTotal * 100) : 0}%</strong></span><b>{test} images</b></div></div><div className="consensus"><h3>Majority summary</h3><div className="consensus-row"><span>Clear majority</span><strong>{clearMajority.length}</strong></div><div className="consensus-row"><span>Unclear majority</span><strong>{unclearMajority.length}</strong></div><div className="consensus-row"><span>Tied</span><strong>{ties.length}</strong></div></div></section></div><section className="panel majority-panel"><div className="panel-heading"><div><h2>Majority image results</h2><p className="muted">Clear and unclear counts for every image.</p></div><span className="count-tag">{available.length} marked</span></div><div className="majority-chart"><div className="chart-row"><span>Clear majority</span><div className="chart-track"><i className="chart-clear" style={{ width: `${clearMajority.length / chartTotal * 100}%` }} /></div><strong>{clearMajority.length}</strong></div><div className="chart-row"><span>Unclear majority</span><div className="chart-track"><i className="chart-unclear" style={{ width: `${unclearMajority.length / chartTotal * 100}%` }} /></div><strong>{unclearMajority.length}</strong></div><div className="chart-row"><span>Tied</span><div className="chart-track"><i className="chart-tie" style={{ width: `${ties.length / chartTotal * 100}%` }} /></div><strong>{ties.length}</strong></div></div><div className="image-results-toolbar"><label>Reset image for reviewer<select value={selectedReviewer} onChange={(event) => setSelectedReviewer(event.target.value)}><option value="">Select reviewer</option>{profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.email}</option>)}</select></label><span>Removing a review returns that image to unmarked for that reviewer.</span></div><div className="image-results-table"><div className="image-result-row image-result-head"><span>Image</span><span>Clear</span><span>Unclear</span><span>Majority</span><span>Status</span><span>Reset</span></div>{imageStats.map((item) => <div className="image-result-row" key={item.id}><span>Ceph {String(item.id).padStart(4, '0')}</span><span className="green-text">{item.clear}</span><span className="red-text">{item.unclear}</span><span className={item.majority === 'clear' ? 'green-text' : item.majority === 'unclear' ? 'red-text' : ''}>{item.majority === 'unmarked' ? '-' : item.majority}</span><span>{item.total ? `${item.total} marked` : 'Unmarked'}</span><span>{selectedReviewer && item.total ? <button className="mini-button danger-button" onClick={() => void resetReviews(selectedReviewer, item.id)}>Reset</button> : '-'}</span></div>)}</div></section></>}</div></main>;
+  return <main className="app-shell"><Header user={user} onLogout={onLogout} /><div className="admin-layout"><div className="admin-heading"><div><p className="eyebrow">ADMIN CONSOLE</p><h1>Research overview</h1><p className="muted">Shared reviewer activity and image-level consensus.</p></div><span className="secure-label"><ShieldCheck size={16} /> Self-hosted storage</span></div>{error && <p className="error">{error}</p>}{loading ? <p className="muted">Loading statistics...</p> : <><div className="stat-grid"><div className="stat-card"><Users size={19} /><span>Reviewers</span><strong>{profiles.length}</strong><small>accounts created</small></div><div className="stat-card"><ClipboardList size={19} /><span>Total marked</span><strong>{reviews.length}</strong><small>shared submissions</small></div><div className="stat-card green-stat"><Check size={19} /><span>Clear majority</span><strong>{clearMajority.length}</strong><small>{available.length ? Math.round(clearMajority.length / available.length * 100) : 0}% of available images</small></div><div className="stat-card"><BarChart3 size={19} /><span>Resolved images</span><strong>{resolvedTotal}</strong><small>{ties.length} tied</small></div></div><div className="admin-columns"><section className="panel"><div className="panel-heading"><div><h2>Reviewer accounts</h2><p className="muted">Create and manage reviewer accounts.</p></div><span className="count-tag">{profiles.length}</span></div><form className="add-reviewer" onSubmit={(event) => void createReviewer(event)}><input type="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="reviewer@email.com" required /><input type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Temporary password" minLength={6} required /><button className="primary"><Plus size={17} /> Add</button></form><div className="table"><div className="table-row table-head"><span>Email</span><span>Marked</span><span>Clear</span><span>Actions</span></div>{profiles.map((profile) => <div className="table-row reviewer-row" key={profile.id}><span>{profile.email}</span><span>{markedByReviewer(profile.id)} / {images.length}</span><span className="green-text">{clearByReviewer(profile.id)}</span><span className="reviewer-actions"><input className="password-reset-input" type="password" value={draftPasswords[profile.id] || ''} onChange={(event) => setDraftPasswords((current) => ({ ...current, [profile.id]: event.target.value }))} placeholder="New password" /><button className="mini-button" onClick={() => void resetPassword(profile.id)}>Reset</button><button className="mini-button danger-button" onClick={() => void resetReviews(profile.id)}>Clear all</button></span></div>)}</div></section><section className="panel split-panel"><div className="panel-heading"><div><h2>Available-image split</h2><p className="muted">70/15/15 from resolved reviewer majorities</p></div></div><div className="split-summary"><strong>{resolvedTotal}</strong><span>resolved images available</span></div><div className="split-bars"><div><span><i className="bar train" />Train <strong>{resolvedTotal ? Math.round(train / resolvedTotal * 100) : 0}%</strong></span><b>{train} images</b></div><div><span><i className="bar validation" />Validation <strong>{resolvedTotal ? Math.round(validation / resolvedTotal * 100) : 0}%</strong></span><b>{validation} images</b></div><div><span><i className="bar test" />Test <strong>{resolvedTotal ? Math.round(test / resolvedTotal * 100) : 0}%</strong></span><b>{test} images</b></div></div><div className="consensus"><h3>Majority summary</h3><div className="consensus-row"><span>Clear majority</span><strong>{clearMajority.length}</strong></div><div className="consensus-row"><span>Unclear majority</span><strong>{unclearMajority.length}</strong></div><div className="consensus-row"><span>Tied</span><strong>{ties.length}</strong></div></div></section></div><section className="panel majority-panel"><div className="panel-heading"><div><h2>Majority image results</h2><p className="muted">Clear and unclear counts for every image.</p></div><span className="count-tag">{available.length} marked</span></div><div className="majority-chart"><div className="chart-row"><span>Clear majority</span><div className="chart-track"><i className="chart-clear" style={{ width: `${clearMajority.length / chartTotal * 100}%` }} /></div><strong>{clearMajority.length}</strong></div><div className="chart-row"><span>Unclear majority</span><div className="chart-track"><i className="chart-unclear" style={{ width: `${unclearMajority.length / chartTotal * 100}%` }} /></div><strong>{unclearMajority.length}</strong></div><div className="chart-row"><span>Tied</span><div className="chart-track"><i className="chart-tie" style={{ width: `${ties.length / chartTotal * 100}%` }} /></div><strong>{ties.length}</strong></div></div><div className="image-results-toolbar"><label>Reset image for reviewer<select value={selectedReviewer} onChange={(event) => setSelectedReviewer(event.target.value)}><option value="">Select reviewer</option>{profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.email}</option>)}</select></label><span>Removing a review returns that image to unmarked for that reviewer.</span></div><div className="image-results-table"><div className="image-result-row image-result-head"><span>Image</span><span>Clear</span><span>Unclear</span><span>Majority</span><span>Status</span><span>Reset</span></div>{imageStats.map((item, itemIndex) => <div className="image-result-row" key={item.id}><span><button className="ceph-link" onClick={() => setOpenIndex(itemIndex)}>{cephName(item.id)}</button></span><span className="green-text">{item.clear}</span><span className="red-text">{item.unclear}</span><span className={item.majority === 'clear' ? 'green-text' : item.majority === 'unclear' ? 'red-text' : ''}>{item.majority === 'unmarked' ? '-' : item.majority}</span><span>{item.total ? `${item.total} marked` : 'Unmarked'}</span><span>{selectedReviewer && item.total ? <button className="mini-button danger-button" onClick={() => void resetReviews(selectedReviewer, item.id)}>Reset</button> : '-'}</span></div>)}</div></section></>}</div>{openIndex !== null && imageStats[openIndex] && <CephModal items={imageStats} index={openIndex} onIndex={(next) => setOpenIndex(Math.max(0, Math.min(imageStats.length - 1, next)))} onClose={() => setOpenIndex(null)} reviews={reviews} profiles={profiles} />}</main>;
 }
 
 export default function Home() {
